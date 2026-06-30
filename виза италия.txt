@@ -1,0 +1,519 @@
+import asyncio
+import sqlite3
+import random
+import imaplib
+import email
+import re
+import base64
+import io
+import imagehash
+from PIL import Image
+from datetime import datetime, timedelta
+from playwright.async_api import async_playwright
+
+# ─── КОНФИГ ───────────────────────────────────────────────────────────────────
+EMAILS = [
+    "popcorntimesqw@gmail.com",
+    "didkddcc@gmail.com",
+    "jdjxjssvsbqiwkcj@gmail.com",
+]
+DB_PATH = "italy.db"
+CODE_MODE = "manual"
+CHROME_DEBUG_PORT = 9222
+
+IMAP_HOST = "mail.businessmailpro.ru"
+IMAP_PORT = 993
+IMAP_USER = "test@businessmailpro.ru"
+IMAP_PASS = "27dbnfkz27"
+
+# ─── РАНДОМНЫЕ ДАННЫЕ ─────────────────────────────────────────────────────────
+FIRST_NAMES_RU = ["Иван", "Сергей", "Михаил", "Александр", "Дмитрий", "Алексей", "Николай", "Андрей"]
+LAST_NAMES_RU  = ["Иванов", "Петров", "Сидоров", "Козлов", "Морозов", "Новиков", "Волков", "Соколов"]
+FIRST_NAMES_EN = ["IVAN", "SERGEI", "MIKHAIL", "ALEXANDER", "DMITRY", "ALEXEY", "NIKOLAY", "ANDREY"]
+LAST_NAMES_EN  = ["IVANOV", "PETROV", "SIDOROV", "KOZLOV", "MOROZOV", "NOVIKOV", "VOLKOV", "SOKOLOV"]
+
+HOTELS = [
+    {"name": "Hotel Roma", "address": "Via Nazionale 22", "city": "Rome", "phone": "390612345678"},
+    {"name": "Albergo Venezia", "address": "Calle Larga 123", "city": "Venice", "phone": "390412345678"},
+    {"name": "Hotel Milano", "address": "Corso Buenos Aires 5", "city": "Milan", "phone": "390212345678"},
+    {"name": "Hotel Firenze", "address": "Via Cavour 10", "city": "Florence", "phone": "390552345678"},
+]
+
+PASS_ISSUERS = [
+    "OVD BEGOVOY MOSCOW",
+    "OVD TVERSKOY MOSCOW",
+    "OVD PRESNENSKIY MOSCOW",
+    "OVD BASMANNYY MOSCOW",
+]
+
+ADDRESSES = [
+    "Moscow Lenina 1",
+    "Moscow Pushkina 5",
+    "Moscow Tverskaya 10",
+    "Moscow Arbat 15",
+]
+
+def random_person():
+    idx = random.randint(0, len(FIRST_NAMES_RU)-1)
+    hotel = random.choice(HOTELS)
+    year = random.randint(1970, 1995)
+    month = random.randint(1, 12)
+    day = random.randint(1, 28)
+    pass_year = random.randint(2018, 2022)
+    pass_month = random.randint(1, 12)
+    pass_day = random.randint(1, 28)
+    internal_series = f"{random.randint(10,99)}{random.randint(10,99)}"
+    internal_num = f"{random.randint(100000,999999)}"
+    return {
+        "ru_fname": FIRST_NAMES_RU[idx],
+        "ru_lname": LAST_NAMES_RU[idx],
+        "en_fname": FIRST_NAMES_EN[idx],
+        "en_lname": LAST_NAMES_EN[idx],
+        "passport_num": str(random.randint(100000000, 999999999)),
+        "birthdate": f"{day:02d}.{month:02d}.{year}",
+        "passdate": f"{pass_day:02d}.{pass_month:02d}.{pass_year}",
+        "passtill": f"{pass_day:02d}.{pass_month:02d}.{pass_year + 10}",
+        "internal_passnum": internal_series + internal_num,
+        "internal_passdate": f"{pass_day:02d}.{pass_month:02d}.{pass_year}",
+        "internal_passwhere": random.choice(PASS_ISSUERS),
+        "internal_address": random.choice(ADDRESSES),
+        "hotel": hotel,
+    }
+
+# ─── IMAP ─────────────────────────────────────────────────────────────────────
+def fetch_email_code(timeout=120):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+            mail.login(IMAP_USER, IMAP_PASS)
+            mail.select("inbox")
+            _, data = mail.search(None, "UNSEEN")
+            ids = data[0].split()
+            if ids:
+                _, msg_data = mail.fetch(ids[-1], "(RFC822)")
+                msg = email.message_from_bytes(msg_data[0][1])
+                body = ""
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        if part.get_content_type() == "text/plain":
+                            body = part.get_payload(decode=True).decode(errors="ignore")
+                            break
+                else:
+                    body = msg.get_payload(decode=True).decode(errors="ignore")
+                codes = re.findall(r'\b\d{6}\b', body)
+                if codes:
+                    mail.logout()
+                    return codes[0]
+            mail.logout()
+        except Exception as e:
+            print(f"[IMAP] {e}")
+        time.sleep(5)
+    return None
+
+# ─── ХЕЛПЕРЫ ──────────────────────────────────────────────────────────────────
+async def safe_check(page, selector):
+    try:
+        await page.check(selector)
+    except Exception as e:
+        print(f"[WARN] check {selector}: {e}")
+
+async def safe_fill(page, selector, value):
+    try:
+        await page.fill(selector, value)
+    except Exception as e:
+        print(f"[WARN] fill {selector}: {e}")
+
+async def safe_select(page, selector, value):
+    try:
+        await page.select_option(selector, value=value)
+    except Exception as e:
+        print(f"[WARN] select {selector}: {e}")
+
+async def safe_click_radio(page, selector):
+    try:
+        await page.click(selector)
+    except Exception as e:
+        print(f"[WARN] radio {selector}: {e}")
+
+async def click_next(page):
+    await page.click('#next_button')
+    try:
+        await page.wait_for_load_state('networkidle', timeout=15000)
+    except:
+        pass
+    await asyncio.sleep(1)
+
+async def has_content(page, text):
+    return text in await page.content()
+
+# ─── СТРАНИЦЫ ─────────────────────────────────────────────────────────────────
+async def page1(page, person, email_addr):
+    print("[PAGE 1] Начало записи...")
+    await page.select_option('select[name="center"]', value='1')
+    await asyncio.sleep(2)
+    await page.select_option('select[name="vtype"]', value='13')
+    await asyncio.sleep(1)
+    await safe_fill(page, 'input[name="num_of_person"]', '1')
+    await safe_fill(page, 'input[name="email"]', email_addr)
+    await safe_fill(page, 'input[name="emailcheck"]', email_addr)
+    await safe_check(page, 'input[name="pers_info"]')
+    await safe_check(page, 'input[name="mobil_info"]')
+    await click_next(page)
+
+async def handle_gmail_warning(page):
+    if await has_content(page, 'gmail.com'):
+        print("[PAGE 1.5] Gmail предупреждение...")
+        await click_next(page)
+
+async def page2(page):
+    if await has_content(page, 'process_accept'):
+        print("[PAGE 2] Сроки рассмотрения...")
+        await safe_check(page, 'input[name="process_accept"]')
+        await click_next(page)
+
+async def page3(page):
+    if await has_content(page, 'center_accept'):
+        print("[PAGE 3] Регистрация МСК...")
+        await safe_check(page, 'input[name="center_accept"]')
+        await click_next(page)
+
+async def page4(page):
+    if not await has_content(page, 'check_email_code'):
+        return
+    print("[PAGE 4] Код подтверждения email...")
+    if CODE_MODE == "imap":
+        code = fetch_email_code(timeout=120)
+        if not code:
+            raise RuntimeError("Код не получен по IMAP")
+    else:
+        code = input("[PAGE 4] Введите 6-значный код из письма: ").strip()
+    await safe_fill(page, 'input[name="check_email_code"]', code)
+    await click_next(page)
+
+async def page6(page):
+    if not await has_content(page, 's_date'):
+        return
+    print("[PAGE 6] Даты поездки...")
+    await page.fill('input[name="s_date"]', '01.09.2026')
+    await page.fill('input[name="f_date"]', '30.09.2026')
+    await click_next(page)
+
+async def page7(page):
+    if not await has_content(page, 'addapp'):
+        return
+    print("[PAGE 7] Добавление заявителя...")
+    await page.click('input[value^="Следующий заявитель"]')
+    await asyncio.sleep(5)
+
+async def page8(page, person, email_addr):
+    if not await has_content(page, 'rupassnum'):
+        return
+    print("[PAGE 8] Данные паспортов...")
+    try:
+        await page.wait_for_selector('select[name="citizenship"]', timeout=60000)
+    except:
+        pass
+    await page.select_option('select[name="citizenship"]', value='70')
+    await page.fill('input[name="rulname"]', person["ru_lname"])
+    await page.fill('input[name="rufname"]', person["ru_fname"])
+    await page.check('input[name="no_rumname"]')
+    await page.fill('input[name="birthdate"]', person["birthdate"])
+    await page.click('input[name="gender"][value="1"]')
+    await page.select_option('select[name="doctype"]', value='0')
+    await page.fill('input[name="rupassnum"]', person["passport_num"])
+    await page.fill('input[name="lname"]', person["en_lname"])
+    await page.fill('input[name="fname"]', person["en_fname"])
+    await page.fill('input[name="passdate"]', person["passdate"])
+    await page.fill('input[name="passtill"]', person["passtill"])
+    await page.select_option('select[name="passwhere"]', value='70')
+    await page.select_option('select[name="homecitizenship"]', value='70')
+    await page.fill('input[name="homecity"]', 'Moscow')
+    await page.fill('input[name="homeaddress"]', person["internal_address"])
+    await page.fill('input[name="homepostal"]', '119017')
+    await page.fill('input[name="appemail"]', email_addr)
+    await page.fill('input[name="appphone"]', '79001234567')
+    await click_next(page)
+
+async def page9(page):
+    if not await has_content(page, 'brhplace'):
+        return
+    print("[PAGE 9] Доп. данные...")
+    await page.select_option('select[name="brhcountry"]', value='272')
+    await page.fill('input[name="brhplace"]', 'Moscow')
+    await page.select_option('select[name="prev_citizenship"]', value='272')
+    await page.click('input[name="family"][value="1"]')
+    await page.select_option('select[name="workdata"]', value='SENZA PROFESSIONE')
+    await page.fill('input[name="workdataText"]', 'DISOCCUPATO')
+    await page.select_option('select[name="workcountry"]', value='70')
+    await page.click('input[name="purpose"][value="1"]')
+    await click_next(page)
+
+async def page10_trip(page):
+    if not await has_content(page, 'countries'):
+        return
+    print("[PAGE 10] Данные о поездке...")
+    try:
+        await page.click('div.ms-parent.select_gen')
+        await asyncio.sleep(0.5)
+        await page.click('li[data-name="ITALY"] input, input[type="checkbox"]', timeout=3000)
+        await page.click('div.ms-parent.select_gen')
+    except:
+        try:
+            await page.select_option('select[name="countries"]', value='133')
+        except Exception as e:
+            print(f"[WARN] countries: {e}")
+    await safe_select(page, 'select[name="nulla"]', '133')
+    await safe_select(page, 'select[name="visanum"]', '2')
+    await safe_click_radio(page, 'input[name="fingers"][value="0"]')
+    await safe_click_radio(page, 'input[name="femrel"][value="0"]')
+    await click_next(page)
+
+async def page11_housing_type(page):
+    if not await has_content(page, 'hostdatatype'):
+        return
+    print("[PAGE 11] Тип проживания...")
+    await safe_click_radio(page, 'input[name="hostdatatype"][value="H"]')
+    await click_next(page)
+
+async def page12_housing_info(page, person):
+    if not await has_content(page, 'hotels'):
+        return
+    print("[PAGE 12] Данные гостиницы...")
+    hotel = person["hotel"]
+    await safe_fill(page, 'input[name="hotels"]', hotel["name"])
+    await safe_fill(page, 'input[name="hotelcity"]', hotel["city"])
+    await safe_fill(page, 'input[name="hoteladdr"]', hotel["address"])
+    await safe_fill(page, 'input[name="hotelpho"]', hotel["phone"])
+    await click_next(page)
+
+async def page13_expenses(page):
+    if not await has_content(page, 'mezziwhom'):
+        return
+    print("[PAGE 13] Расходы заявителя...")
+    await safe_click_radio(page, 'input[name="mezziwhom"][value="0"]')
+    await click_next(page)
+
+async def page14_funds(page):
+    if not await has_content(page, 'mezzi1'):
+        return
+    print("[PAGE 14] Средства...")
+    await safe_check(page, 'input[name="mezzi1"]')
+    await click_next(page)
+
+async def page15_other_person(page):
+    if not await has_content(page, 'other_names'):
+        return
+    print("[PAGE 15] Данные лица заполняющего — пропускаем...")
+    await click_next(page)
+
+async def page16_applicant_list(page):
+    if not await has_content(page, 'tofinish'):
+        return
+    print("[PAGE 16] Список заявителей — оформляем...")
+    await page.click('input[onclick*="tofinish"]')
+    try:
+        await page.wait_for_load_state('networkidle', timeout=15000)
+    except:
+        pass
+    await asyncio.sleep(1)
+
+async def page17_confirm(page):
+    if not await has_content(page, 'data_valid'):
+        return
+    print("[PAGE 17] Подтверждение достоверности...")
+    await safe_check(page, 'input[name="data_valid"]')
+    await click_next(page)
+
+async def page18_contract(page):
+    if not await has_content(page, 'visa_text'):
+        return
+    print("[PAGE 18] Выбор лица для договора...")
+    options = await page.query_selector_all('select[name="visa_text"] option')
+    for opt in options:
+        val = await opt.get_attribute('value')
+        if val and val != '0' and val != '-1':
+            await page.select_option('select[name="visa_text"]', value=val)
+            break
+    await click_next(page)
+
+async def page19_internal_passport(page, person):
+    if not await has_content(page, 'info_rupasswhere'):
+        return
+    print("[PAGE 19] Данные внутреннего паспорта...")
+    await safe_fill(page, 'input[name="info_passnum"]', person["internal_passnum"])
+    await safe_fill(page, 'input[name="info_passdate"]', person["internal_passdate"])
+    await safe_fill(page, 'input[name="info_rupasswhere"]', person["internal_passwhere"])
+    await safe_fill(page, 'input[name="info_address"]', person["internal_address"])
+    await click_next(page)
+
+async def page20_captcha2(page):
+    if not await has_content(page, 'itaCaptchaFrame'):
+        return
+    print("[PAGE 20] Вторая капча...")
+    await page5_captcha(page)
+
+async def page21_booking(page):
+    if not await has_content(page, 'app_date'):
+        return
+    print("[PAGE 21] Оформление записи — ищем дату...")
+    content = await page.content()
+    if 'на ближайшие 2 недели' in content.lower() or 'ближайшие 2 недели' in content:
+        print("[PAGE 21] ⚠️ АНКЕТА В БАНЕ — нет доступных дат!")
+        return False
+
+    # Читаем ближайшую доступную дату прямо со страницы
+    nearest_date = None
+    try:
+        # Сайт показывает ближайшую дату в тексте страницы
+        date_matches = re.findall(r'\b(\d{2}\.\d{2}\.\d{4})\b', content)
+        for d in date_matches:
+            try:
+                parsed = datetime.strptime(d, "%d.%m.%Y")
+                if parsed > datetime.now():
+                    nearest_date = d
+                    break
+            except:
+                pass
+    except:
+        pass
+
+    if nearest_date:
+        print(f"[PAGE 21] Ближайшая дата со страницы: {nearest_date}")
+        dates_to_try = [nearest_date]
+        # Добавляем несколько дней после неё на случай если слоты заняты
+        base = datetime.strptime(nearest_date, "%d.%m.%Y")
+        for i in range(1, 10):
+            dates_to_try.append((base + timedelta(days=i)).strftime("%d.%m.%Y"))
+    else:
+        print("[PAGE 21] Дата со страницы не найдена, перебираем с завтра...")
+        dates_to_try = []
+        start = datetime.now() + timedelta(days=1)
+        for i in range(30):
+            dates_to_try.append((start + timedelta(days=i)).strftime("%d.%m.%Y"))
+
+    found_slot = False
+    for date_str in dates_to_try:
+        await safe_fill(page, 'input[name="app_date"]', date_str)
+        await page.evaluate("document.querySelector('input[name=\"app_date\"]').dispatchEvent(new Event('change'))")
+        await asyncio.sleep(2)
+        try:
+            options = await page.query_selector_all('select[name="timeslot"] option')
+            for opt in options:
+                val = await opt.get_attribute('value')
+                text = await opt.inner_text()
+                if val and val != '0' and 'нет' not in text.lower():
+                    await page.select_option('select[name="timeslot"]', value=val)
+                    print(f"[PAGE 21] ✅ Дата: {date_str}, слот: {text.strip()}")
+                    found_slot = True
+                    break
+        except:
+            pass
+        if found_slot:
+            break
+
+    if not found_slot:
+        print("[PAGE 21] ❌ Свободных дат не найдено")
+        return False
+
+    await click_next(page)
+    return True
+
+# ─── MAIN ─────────────────────────────────────────────────────────────────────
+async def fill_form():
+    try:
+        with open("email_index.txt", "r") as f:
+            idx = int(f.read().strip())
+    except:
+        idx = 0
+
+    email_addr = EMAILS[idx % len(EMAILS)]
+
+    with open("email_index.txt", "w") as f:
+        f.write(str(idx + 1))
+
+    person = random_person()
+
+    print(f"[BOT] Прогон #{idx + 1}, email: {email_addr}")
+    print(f"[BOT] Заявитель: {person['en_lname']} {person['en_fname']}")
+    print(f"[BOT] Гостиница: {person['hotel']['name']}")
+
+    async with async_playwright() as p:
+        try:
+            browser = await p.chromium.connect_over_cdp(f"http://localhost:{CHROME_DEBUG_PORT}")
+            print("[BOT] ✅ Подключились к реальному Chrome")
+            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+            page = await context.new_page()
+        except Exception as e:
+            print(f"[BOT] Chrome не найден, запускаем Playwright...")
+            browser = await p.chromium.launch(
+                headless=False,
+                args=['--disable-blink-features=AutomationControlled', '--no-sandbox']
+            )
+            context = await browser.new_context(
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                viewport={'width': 1280, 'height': 800},
+                locale='ru-RU',
+            )
+            page = await context.new_page()
+            await page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+
+        print("[BOT] Открываем сайт...")
+        await page.goto('https://italyvms.com/autoform/')
+        try:
+            await page.wait_for_load_state('networkidle', timeout=15000)
+        except:
+            pass
+        await asyncio.sleep(1)
+
+        try:
+            await page1(page, person, email_addr)
+            await handle_gmail_warning(page)
+            await page2(page)
+            await page3(page)
+            await page4(page)
+            await page5_captcha(page)
+            await page6(page)
+            await page7(page)
+            await page8(page, person, email_addr)
+            await page9(page)
+            await page10_trip(page)
+            await page11_housing_type(page)
+            await page12_housing_info(page, person)
+            await page13_expenses(page)
+            await page14_funds(page)
+            await page15_other_person(page)
+            await page16_applicant_list(page)
+            await page17_confirm(page)
+            await page18_contract(page)
+            await page19_internal_passport(page, person)
+            await page20_captcha2(page)
+            result = await page21_booking(page)
+
+            if result:
+                print("\n[BOT] ✅ АНКЕТА ПРОШЛА ЧИСТО — дата выбрана!")
+                print(f"[BOT] URL: {page.url}")
+            else:
+                print("\n[BOT] ❌ Анкета не прошла — нет дат (теневой бан)")
+
+            print("\n[BOT] Браузер открыт. Ctrl+C для выхода.")
+            try:
+                while True:
+                    await asyncio.sleep(1)
+            except KeyboardInterrupt:
+                pass
+
+        except Exception as e:
+            print(f"\n[ERROR] {e}")
+            print(f"[ERROR] URL: {page.url}")
+            try:
+                while True:
+                    await asyncio.sleep(1)
+            except KeyboardInterrupt:
+                pass
+
+        await browser.close()
+
+if __name__ == "__main__":
+    asyncio.run(fill_form())
